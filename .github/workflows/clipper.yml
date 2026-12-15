@@ -1,0 +1,161 @@
+name: Stream Clipper
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "YouTube / Twitch / Kick stream or VOD URL"
+        required: false
+        default: ""
+      mode:
+        description: "Mode"
+        type: choice
+        options: [auto, vod, live, preview, selftest]
+        default: auto
+      niche:
+        description: "Content niche"
+        type: choice
+        options: [gaming, irl, podcast, just_chatting]
+        default: gaming
+      style:
+        description: "Editing style"
+        type: choice
+        options: [viral, gaming_pro, chaos, cinematic, podcast_pro, noir, clean, esports, editorial, reaction]
+        default: viral
+      layout:
+        description: "Video layout"
+        type: choice
+        options: [auto, split, pip, podcast_split, speaker_track, crop, fill]
+        default: auto
+      analysis_level:
+        description: "Highlight analysis depth"
+        type: choice
+        options: [fast, balanced, deep]
+        default: balanced
+      caption_style:
+        description: "Caption style"
+        type: choice
+        options: [hormozi, kinetic, karaoke, neon, boxed, minimal]
+        default: hormozi
+      num_clips:
+        description: "Number of clips (or clips per live segment)"
+        default: "5"
+      clip_len:
+        description: "Target clip length (seconds)"
+        default: "45"
+      start:
+        description: "VOD start time (HH:MM:SS)"
+        default: ""
+      end:
+        description: "VOD end time (HH:MM:SS)"
+        default: ""
+      segment_minutes:
+        description: "Live segment length (minutes)"
+        default: "10"
+      live_max_minutes:
+        description: "Max live recording minutes per run"
+        default: "330"
+      captions:
+        type: boolean
+        default: true
+      hook:
+        type: boolean
+        default: true
+      facecam:
+        type: choice
+        options: [auto, none, top-left, top-right, bottom-left, bottom-right]
+        default: auto
+      cam_size:
+        description: "Manual facecam width % (20-35)"
+        default: "25"
+      game_fit:
+        type: choice
+        options: [fill, wide]
+        default: fill
+      focus:
+        type: choice
+        options: [auto, action, center, face, left, right]
+        default: auto
+      resolution:
+        type: choice
+        options: ["1080", "1440"]
+        default: "1080"
+      quality:
+        type: choice
+        options: [standard, high, max]
+        default: high
+      language:
+        default: "auto"
+      whisper_model:
+        type: choice
+        options: [tiny, base, small, medium]
+        default: base
+      chain_index:
+        description: "Internal live continuation counter"
+        default: "0"
+      extra_args:
+        description: "Optional CLI flags (e.g. --bg-style gradient --sfx false --platform shorts --cold-open true)"
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  clip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install system deps & fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-montserrat fonts-dejavu-core
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+      - name: Write YouTube cookies if provided
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s' "$YT_COOKIES" > cookies.txt
+          fi
+      - name: Run Stream Clipper v5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          IN_URL: ${{ inputs.url }}
+          IN_MODE: ${{ inputs.mode }}
+          IN_NICHE: ${{ inputs.niche }}
+          IN_STYLE: ${{ inputs.style }}
+          IN_ANALYSIS_LEVEL: ${{ inputs.analysis_level }}
+          IN_LAYOUT: ${{ inputs.layout }}
+          IN_CAPTION_STYLE: ${{ inputs.caption_style }}
+          IN_NUM_CLIPS: ${{ inputs.num_clips }}
+          IN_CLIP_LEN: ${{ inputs.clip_len }}
+          IN_START: ${{ inputs.start }}
+          IN_END: ${{ inputs.end }}
+          IN_SEGMENT_MINUTES: ${{ inputs.segment_minutes }}
+          IN_LIVE_MAX_MINUTES: ${{ inputs.live_max_minutes }}
+          IN_CAPTIONS: ${{ inputs.captions }}
+          IN_HOOK: ${{ inputs.hook }}
+          IN_FACECAM: ${{ inputs.facecam }}
+          IN_CAM_SIZE: ${{ inputs.cam_size }}
+          IN_GAME_FIT: ${{ inputs.game_fit }}
+          IN_FOCUS: ${{ inputs.focus }}
+          IN_RESOLUTION: ${{ inputs.resolution }}
+          IN_QUALITY: ${{ inputs.quality }}
+          IN_LANGUAGE: ${{ inputs.language }}
+          IN_WHISPER_MODEL: ${{ inputs.whisper_model }}
+          IN_CHAIN_INDEX: ${{ inputs.chain_index }}
+        run: python clipper.py ${{ inputs.extra_args }}
