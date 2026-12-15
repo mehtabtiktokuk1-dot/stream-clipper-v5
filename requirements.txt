@@ -1,0 +1,12 @@
+# Core media stack
+yt-dlp[default]
+streamlink
+faster-whisper
+chat-downloader
+numpy
+opencv-python-headless<5
+Pillow
+requests
+
+# Web studio UI
+gradio>=5.0

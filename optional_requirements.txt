@@ -1,0 +1,6 @@
+# Optional scene detection / editing audit tooling
+scenedetect>=0.7.4
+
+# Optional higher-cost diarization stack (not installed by default in Colab)
+# whisperx
+# pyannote.audio
