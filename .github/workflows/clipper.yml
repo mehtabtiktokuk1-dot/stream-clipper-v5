@@ -27,6 +27,11 @@ on:
         type: choice
         options: [auto, split, pip, podcast_split, speaker_track, crop, fill]
         default: auto
+      platform:
+        description: "Target platform (sets platform-safe caption/hook placement)"
+        type: choice
+        options: [all, tiktok, reels, facebook, shorts]
+        default: all
       analysis_level:
         description: "Highlight analysis depth"
         type: choice
@@ -55,6 +60,9 @@ on:
       live_max_minutes:
         description: "Max live recording minutes per run"
         default: "330"
+      workers:
+        description: "Parallel render workers (1 is safest on GitHub-hosted runners)"
+        default: "1"
       captions:
         type: boolean
         default: true
@@ -65,17 +73,6 @@ on:
         type: choice
         options: [auto, none, top-left, top-right, bottom-left, bottom-right]
         default: auto
-      cam_size:
-        description: "Manual facecam width % (20-35)"
-        default: "25"
-      game_fit:
-        type: choice
-        options: [fill, wide]
-        default: fill
-      focus:
-        type: choice
-        options: [auto, action, center, face, left, right]
-        default: auto
       resolution:
         type: choice
         options: ["1080", "1440"]
@@ -84,38 +81,131 @@ on:
         type: choice
         options: [standard, high, max]
         default: high
-      language:
-        default: "auto"
       whisper_model:
+        description: "Local fallback Whisper model (medium improves accuracy; small is faster)"
         type: choice
-        options: [tiny, base, small, medium]
-        default: base
-      chain_index:
-        description: "Internal live continuation counter"
-        default: "0"
+        options: [tiny, base, small, medium, large-v3]
+        default: medium
+      asr_provider:
+        description: "Auto uses Groq when configured; Groq mode fails instead of silently falling back"
+        type: choice
+        options: [auto, groq, local]
+        default: auto
+      groq_asr_model:
+        description: "Hosted transcription model"
+        type: choice
+        options: [whisper-large-v3, whisper-large-v3-turbo]
+        default: whisper-large-v3
+      cold_open:
+        description: "Tease a strong payoff briefly before the clip setup"
+        type: choice
+        options: [auto, true, false]
+        default: auto
       extra_args:
         description: "Optional CLI flags (e.g. --bg-style gradient --sfx false --platform shorts --cold-open true)"
         default: ""
 
+# Default to read-only. The clip job receives only the contents permission
+# required by the optional GitHub Release delivery path.
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   clip:
-    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Pin the OS image so package names and system libraries do not shift when
+    # GitHub moves the ubuntu-latest alias to a new Ubuntu release.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      HF_HOME: ${{ github.workspace }}/.cache/huggingface
+      HF_HUB_CACHE: ${{ github.workspace }}/.cache/huggingface/hub
+      MODELS_DIR: models
+      WORK_DIR: work
+      IN_CACHE_DIR: work/cache
+      OUT_DIR: output
+      IN_WORKERS: ${{ inputs.workers }}
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install system deps & fonts
+          cache-dependency-path: requirements.txt
+      - name: Prepare model cache directories
+        run: mkdir -p .cache/huggingface/hub models work/cache output
+      - name: Restore AI model cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/huggingface/hub
+            models
+          key: ${{ runner.os }}-stream-clipper-models-${{ inputs.whisper_model }}-v1
+          restore-keys: |
+            ${{ runner.os }}-stream-clipper-models-${{ inputs.whisper_model }}-
+            ${{ runner.os }}-stream-clipper-models-
+      - name: Check runner media tools
+        id: media_check
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-montserrat fonts-dejavu-core
-      - name: Install Python deps
-        run: pip install -r requirements.txt
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            echo "ffmpeg_ready=true" >> "$GITHUB_OUTPUT"
+            echo "Runner already has FFmpeg and ffprobe; reusing them."
+          else
+            echo "ffmpeg_ready=false" >> "$GITHUB_OUTPUT"
+            echo "FFmpeg binaries are missing; installing cached static binaries."
+          fi
+      - name: Set up FFmpeg and ffprobe (cached static binaries)
+        if: steps.media_check.outputs.ffmpeg_ready != 'true'
+        timeout-minutes: 5
+        uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: release
+          linking-type: static
+      - name: Install caption font support only (bounded APT)
+        timeout-minutes: 4
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -Eeuo pipefail
+          if command -v fc-list >/dev/null 2>&1 && fc-match 'DejaVu Sans' >/dev/null 2>&1; then
+            echo "Fontconfig and a usable font are already available; skipping APT."
+          else
+            echo "Installing only fontconfig and DejaVu Sans for deterministic captions."
+            sudo timeout 120s apt-get \
+              -o Acquire::Retries=2 \
+              -o Acquire::http::Timeout=12 \
+              -o Acquire::https::Timeout=12 \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Languages=none \
+              update
+            sudo env DEBIAN_FRONTEND=noninteractive timeout 90s apt-get \
+              -o Dpkg::Use-Pty=0 \
+              -o Acquire::Retries=2 \
+              -o Acquire::http::Timeout=12 \
+              -o Acquire::https::Timeout=12 \
+              -o Acquire::ForceIPv4=true \
+              install -y --no-install-recommends fontconfig fonts-dejavu-core
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          fc-match 'DejaVu Sans' | head -n 1
+      - name: Install Python runtime dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --prefer-binary -r requirements.txt
+      - name: Verify media and Python runtime
+        run: |
+          python - <<'PY'
+          import cv2, faster_whisper, numpy, PIL, requests, streamlink, yt_dlp
+          print('OpenCV:', cv2.__version__)
+          print('NumPy:', numpy.__version__)
+          print('Python dependencies: OK')
+          PY
       - name: Write YouTube cookies if provided
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
@@ -127,9 +217,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_ASR_API_KEY: ${{ secrets.GROQ_ASR_API_KEY }}
+          GROQ_ASR_MODEL: ${{ inputs.groq_asr_model }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -137,6 +231,7 @@ jobs:
           IN_URL: ${{ inputs.url }}
           IN_MODE: ${{ inputs.mode }}
           IN_NICHE: ${{ inputs.niche }}
+          IN_PLATFORM: ${{ inputs.platform }}
           IN_STYLE: ${{ inputs.style }}
           IN_ANALYSIS_LEVEL: ${{ inputs.analysis_level }}
           IN_LAYOUT: ${{ inputs.layout }}
@@ -150,12 +245,27 @@ jobs:
           IN_CAPTIONS: ${{ inputs.captions }}
           IN_HOOK: ${{ inputs.hook }}
           IN_FACECAM: ${{ inputs.facecam }}
-          IN_CAM_SIZE: ${{ inputs.cam_size }}
-          IN_GAME_FIT: ${{ inputs.game_fit }}
-          IN_FOCUS: ${{ inputs.focus }}
+          IN_CAM_SIZE: "25"
+          IN_GAME_FIT: "fill"
+          IN_FOCUS: "auto"
           IN_RESOLUTION: ${{ inputs.resolution }}
           IN_QUALITY: ${{ inputs.quality }}
-          IN_LANGUAGE: ${{ inputs.language }}
+          IN_LANGUAGE: "auto"
           IN_WHISPER_MODEL: ${{ inputs.whisper_model }}
-          IN_CHAIN_INDEX: ${{ inputs.chain_index }}
-        run: python clipper.py ${{ inputs.extra_args }}
+          IN_ASR_PROVIDER: ${{ inputs.asr_provider }}
+          IN_ASR_QUALITY: "accuracy"
+          IN_ASR_HINTS: ""
+          IN_COLD_OPEN: ${{ inputs.cold_open }}
+          IN_CHAIN_INDEX: "0"
+          IN_EXTRA_ARGS: ${{ inputs.extra_args }}
+          IN_WORKERS: ${{ inputs.workers }}
+        run: python clipper.py
+      - name: Upload rendered clips and review files
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stream-clipper-output-${{ github.run_id }}
+          path: output/
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 0
