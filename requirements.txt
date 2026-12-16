@@ -1,12 +1,9 @@
-# Core media stack
+# GitHub Actions CLI runtime (Gradio is not needed for the headless clipper)
 yt-dlp[default]
 streamlink
-faster-whisper
+faster-whisper>=1.1.0,<2
 chat-downloader
-numpy
+numpy>=1.26,<2.3
 opencv-python-headless<5
 Pillow
-requests
-
-# Web studio UI
-gradio>=5.0
+requests>=2.31

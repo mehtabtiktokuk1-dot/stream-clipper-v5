@@ -7,6 +7,7 @@ On GitHub:      Actions tab -> "Stream Clipper" -> Run workflow.
 """
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -16,7 +17,11 @@ from stream_clipper.pipeline import run_live, run_preview, run_vod, selftest
 
 
 def main():
-    cfg = parse_args()
+    # GitHub Actions passes custom flags through an environment variable rather
+    # than interpolating user input into a shell command. This preserves quoted
+    # values while avoiding shell expansion/injection.
+    extra = shlex.split(os.getenv("IN_EXTRA_ARGS", ""), posix=True)
+    cfg = parse_args([*sys.argv[1:], *extra] if extra else None)
     Path(cfg.out).mkdir(parents=True, exist_ok=True)
     work = Path(os.getenv("WORK_DIR", "work")).resolve()
     work.mkdir(parents=True, exist_ok=True)
