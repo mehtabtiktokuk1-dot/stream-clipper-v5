@@ -29,6 +29,7 @@ from .audio_hype import (
 from .config import MIN_LIVE_SCORE, PAD, SR
 from .delivery import deliver, validate_render, write_contact_sheet, write_manifest, write_posting_guide
 from .layouts import plan_layout, render_clip
+from .captions import caption_quality
 from .llm import rank_candidates
 from .media import (
     decode_audio,
@@ -48,8 +49,8 @@ from .vision import CAM_STATE, reset_cam_state
 from .visual_analysis import visual_event_signal
 
 
-def _cache_key(label, start, dur, model, lang, source_id=""):
-    raw = f"{source_id}:{label}:{round(start, 1)}:{round(dur, 1)}:{model}:{lang}"
+def _cache_key(label, start, dur, model, lang, source_id="", asr_signature=""):
+    raw = f"{source_id}:{label}:{round(start, 1)}:{round(dur, 1)}:{model}:{lang}:{asr_signature}"
     return hashlib.sha1(raw.encode()).hexdigest()[:20]
 
 
@@ -101,19 +102,39 @@ def analyse_and_clip(a16, get_sources, src_offset, cfg, work, label, n_clips, ch
         pre, post = min(4.0, s0), min(4.0, n - (s0 + L))
         a0 = s0 - pre
         win_dur = (s0 + L + post) - a0
-        ck = _cache_key(label, src_offset + a0, win_dur, cfg.whisper_model, cfg.language, _source_fingerprint(cfg.url))
+        provider_setting = str(getattr(cfg, "asr_provider", "auto") or "auto").lower()
+        groq_available = bool(os.getenv("GROQ_ASR_API_KEY") or os.getenv("GROQ_API_KEY"))
+        expected_provider = "groq" if provider_setting == "groq" or (provider_setting == "auto" and groq_available) else "local"
+        asr_signature = ":".join([
+            "asr-pipeline-v2", expected_provider, str(getattr(cfg, "asr_quality", "accuracy")),
+            str(os.getenv("GROQ_ASR_MODEL", "whisper-large-v3")), str(getattr(cfg, "asr_hints", "")),
+        ])
+        ck = _cache_key(label, src_offset + a0, win_dur, cfg.whisper_model, cfg.language,
+                        _source_fingerprint(cfg.url), asr_signature)
         cfile = cache_dir / f"{ck}.json"
+        audio_window = a16[int(a0 * SR):int((s0 + L + post) * SR)]
         if cfile.exists():
             try:
                 cached = json.loads(cfile.read_text(encoding="utf-8"))
+                cached_providers = set(cached.get("providers") or [w.get("asr") for w in cached.get("words", []) if w.get("asr")])
+                if cached_providers and expected_provider not in cached_providers:
+                    raise ValueError(f"cached ASR provider {sorted(cached_providers)} does not match selected provider {expected_provider}")
+                if not cached_providers and expected_provider == "groq":
+                    raise ValueError("legacy cache has no provider provenance; re-transcribing for hosted ASR")
                 text, words = cached["text"], cached["words"]
-            except Exception:
-                text, words = transcribe(a16[int(a0 * SR):int((s0 + L + post) * SR)], cfg)
+            except Exception as cache_error:
+                log("ASR cache ignored:", str(cache_error)[:160])
+                text, words = transcribe(audio_window, cfg)
+                providers = sorted({str(w.get("asr")) for w in words if w.get("asr")})
+                cfile.write_text(json.dumps({"text": text, "words": words, "providers": providers}), encoding="utf-8")
         else:
             try:
-                text, words = transcribe(a16[int(a0 * SR):int((s0 + L + post) * SR)], cfg)
-                cfile.write_text(json.dumps({"text": text, "words": words}), encoding="utf-8")
+                text, words = transcribe(audio_window, cfg)
+                providers = sorted({str(w.get("asr")) for w in words if w.get("asr")})
+                cfile.write_text(json.dumps({"text": text, "words": words, "providers": providers}), encoding="utf-8")
             except Exception as e:
+                if provider_setting == "groq":
+                    raise
                 log("transcribe failed:", str(e)[:150])
                 text, words = "", []
 
@@ -209,12 +230,14 @@ def analyse_and_clip(a16, get_sources, src_offset, cfg, work, label, n_clips, ch
             return None
 
         thumb = out.with_name(out.stem + "_thumb.jpg")
+        cap_quality = caption_quality(c.get("words") or [])
         meta = (
             f"{c['title'] or c['hook']}\n{c['tags']}\n\n"
             f"Hook: {c['hook']}\n"
-            f"Style: {cfg.style} | Captions: {cfg.caption_style} | Layout: {used_plan['layout']}\n"
+            f"Style: {cfg.style} | Captions: {cfg.caption_style} | Layout: {used_plan['layout']} | Platform: {cfg.platform}\n"
             f"Source time: {sec_to_hms(src_offset + c['start'])}\n"
             f"Duration: {eff_dur:.1f}s | Score: {c['final']:.2f}\n"
+            f"Caption ASR: {', '.join(cap_quality.get('providers_used') or []) or 'unavailable'} | Confidence indicator: {cap_quality.get('mean_confidence')} | Low-confidence words: {cap_quality.get('low_confidence_words')}\n"
         )
         deliver(out, meta, thumb=thumb if thumb.exists() else None)
         return {
@@ -238,6 +261,8 @@ def analyse_and_clip(a16, get_sources, src_offset, cfg, work, label, n_clips, ch
             "style": cfg.style,
             "caption_style": cfg.caption_style,
             "score_breakdown": c.get("score_breakdown", {}),
+            "caption_quality": cap_quality,
+            "platform": cfg.platform,
             "quality_check": qc,
             "source": str(cfg.url),
             "source_seconds": round(src_offset + c["start"], 3),
@@ -320,6 +345,7 @@ def run_vod(cfg, work):
     if end - start < 20:
         raise RuntimeError("selected range is too short")
     log(f"VOD range {sec_to_hms(start)} -> {sec_to_hms(end)} ({(end - start) / 60:.1f} min)")
+    stage_started = time.monotonic()
 
     if local:
         a16 = decode_audio(cfg.url, ss=start, dur=end - start)
@@ -327,29 +353,50 @@ def run_vod(cfg, work):
         for old in work.glob("aud.*"):
             old.unlink()
         full_vod = start <= 1.0 and (not duration or end >= duration - 1.0)
-        log("downloading audio..." + (" (full VOD)" if full_vod else " (section)"))
+        log("stage 1/5: downloading audio" + (" (full VOD)" if full_vod else " (selected section)"))
         if full_vod:
             ytdlp(["-f", "bestaudio/best", "-o", str(work / "aud.%(ext)s"), cfg.url], plat, timeout=900)
-            log("decoding audio...")
-            a16 = decode_audio(sorted(work.glob("aud.*"))[0], ss=start, dur=end - start)
+            log(f"audio download complete in {time.monotonic() - stage_started:.1f}s")
+            log("stage 2/5: decoding downloaded audio...")
+            decode_started = time.monotonic()
+            audio_files = sorted(work.glob("aud.*"))
+            if not audio_files:
+                raise RuntimeError("yt-dlp finished but no aud.* file was created")
+            a16 = decode_audio(audio_files[0], ss=start, dur=end - start)
+            log(f"audio decode complete in {time.monotonic() - decode_started:.1f}s")
         else:
             try:
                 ytdlp(["--download-sections", f"*{start:.2f}-{end:.2f}", "-f", "bestaudio/best",
                        "-o", str(work / "aud.%(ext)s"), cfg.url], plat, timeout=600)
-                log("decoding audio...")
-                a16 = decode_audio(sorted(work.glob("aud.*"))[0])
+                log(f"audio section download complete in {time.monotonic() - stage_started:.1f}s")
+                log("stage 2/5: decoding downloaded audio...")
+                decode_started = time.monotonic()
+                audio_files = sorted(work.glob("aud.*"))
+                if not audio_files:
+                    raise RuntimeError("yt-dlp finished but no aud.* file was created")
+                a16 = decode_audio(audio_files[0])
+                log(f"audio decode complete in {time.monotonic() - decode_started:.1f}s")
             except Exception as e:
                 log("audio section failed, downloading whole audio:", str(e)[-200:])
                 ytdlp(["-f", "bestaudio/best", "-o", str(work / "aud.%(ext)s"), cfg.url], plat, timeout=900)
-                log("decoding audio...")
-                a16 = decode_audio(sorted(work.glob("aud.*"))[0], ss=start, dur=end - start)
+                log("stage 2/5: decoding full audio fallback...")
+                decode_started = time.monotonic()
+                audio_files = sorted(work.glob("aud.*"))
+                if not audio_files:
+                    raise RuntimeError("yt-dlp fallback finished but no aud.* file was created")
+                a16 = decode_audio(audio_files[0], ss=start, dur=end - start)
+                log(f"audio decode complete in {time.monotonic() - decode_started:.1f}s")
 
     if len(a16) < SR * 20:
         raise RuntimeError("no audio received")
     n = len(a16) // SR
+    log(f"audio ready: {n // 60}m {n % 60}s sampled ({time.monotonic() - stage_started:.1f}s elapsed)")
+    chat = None
     if plat in ("youtube", "twitch"):
-        log("fetching chat replay...")
-    chat = fetch_vod_chat(cfg.url, start, end) if plat in ("youtube", "twitch") else None
+        log("stage 3/5: fetching chat replay (this can take a while on streams with large chat logs)...")
+        chat_started = time.monotonic()
+        chat = fetch_vod_chat(cfg.url, start, end)
+        log(f"chat replay finished in {time.monotonic() - chat_started:.1f}s ({'available' if chat else 'no replay data'})")
     heat = heat_signal(info, start, n) if info else None
     visual = None
     try:
@@ -357,8 +404,10 @@ def run_vod(cfg, work):
             visual_src = local_src(cfg.url, 0)
         else:
             visual_src = {"inputs": direct_inputs(cfg.url, plat, 1440 if cfg.resolution == "1440" else 1080), "ss": 0.0, "cleanup": None}
-        log("scanning low-resolution visual activity...")
+        log("stage 4/5: scanning low-resolution visual activity...")
+        visual_started = time.monotonic()
         visual = visual_event_signal(visual_src, start, end - start, work, level=cfg.analysis_level)
+        log(f"visual scan finished in {time.monotonic() - visual_started:.1f}s")
     except Exception as e:
         log("visual scan skipped:", str(e)[:160])
     log(f"signals: audio yes, chat {'yes' if chat else 'no'}, replay {'yes' if heat is not None else 'no'}, visual {'yes' if visual is not None else 'no'}")
@@ -374,6 +423,7 @@ def run_vod(cfg, work):
             log("direct stream failed:", str(e)[-200:])
         yield fetch_section(cfg.url, plat, start + s, start + s + L, work, f"{int(s)}", cfg)
 
+    log("stage 5/5: scoring highlights, transcribing candidates and rendering clips...")
     res = analyse_and_clip(a16, get_sources, start, cfg, work, "vod", cfg.num_clips, chat, heat, visual=visual)
     log(f"done: {len(res)} clips (see POSTING.md and manifest.json)")
 
@@ -518,6 +568,9 @@ def dispatch_next(cfg):
         hook=str(cfg.hook).lower(), resolution=cfg.resolution, focus=cfg.focus, layout=cfg.layout,
         facecam=cfg.facecam, cam_size=cfg.cam_size, game_fit=cfg.game_fit, quality=cfg.quality,
         language=cfg.language, whisper_model=cfg.whisper_model,
+        groq_asr_model=os.getenv("GROQ_ASR_MODEL", "whisper-large-v3"),
+        platform=cfg.platform, asr_provider=cfg.asr_provider, asr_quality=cfg.asr_quality,
+        asr_hints=cfg.asr_hints, cold_open=cfg.cold_open,
         chain_index=int(cfg.chain_index) + 1,
     )
     for k, v in vals.items():
@@ -606,6 +659,9 @@ def selftest(cfg, work):
         sub_work = work / name.replace(".mp4", "")
         sub_work.mkdir(exist_ok=True)
         render_clip(local_src(src, 0), 9.0, words, "THIS IS HOW YOUR HOOK LOOKS", out, c, sub_work, peak_times=[3.0, 6.2], category=cat)
-        log(f"selftest OK -> {out} ({out.stat().st_size // 1024} KB)")
-        deliver(out, f"Self test clip ({layout} / {style} / {cstyle})")
-    log("All 5 v5 self-test clips rendered successfully.")
+        qc = validate_render(out, expected_w=1440 if c.resolution == "1440" else 1080,
+                             expected_h=(1440 if c.resolution == "1440" else 1080) * 16 // 9)
+        if not qc.get("ok") or abs(float(qc.get("duration", 0)) - 9.0) > 1.5:
+            raise RuntimeError(f"selftest QC failed for {name}: {qc}")
+        log(f"selftest PASS -> {out} ({out.stat().st_size // 1024} KB, {qc['duration']:.1f}s)")
+    log("All 5 v5 self-test clips rendered and passed export QC. No external delivery was triggered.")

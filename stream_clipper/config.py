@@ -238,7 +238,7 @@ EDIT_STYLES = {
 CAPTION_STYLES = ["hormozi", "karaoke", "neon", "boxed", "minimal", "kinetic"]
 LAYOUT_CHOICES = ["auto", "split", "pip", "podcast_split", "speaker_track", "crop", "fill"]
 BG_STYLES = ["blur", "gradient", "black"]
-PLATFORM_CHOICES = ["all", "tiktok", "reels", "shorts"]
+PLATFORM_CHOICES = ["all", "tiktok", "reels", "facebook", "shorts"]
 
 
 def truthy(v):
@@ -252,10 +252,13 @@ def parse_args(argv=None):
     ap.add_argument("--mode", default=e("IN_MODE", "auto"), choices=["auto", "vod", "live", "selftest", "preview"])
     ap.add_argument("--niche", default=e("IN_NICHE", "gaming"), choices=list(NICHE_HINT))
     ap.add_argument("--platform", default=e("IN_PLATFORM", "all"), choices=PLATFORM_CHOICES)
+    ap.add_argument("--asr-provider", dest="asr_provider", default=e("IN_ASR_PROVIDER", "auto"), choices=["auto", "groq", "local"])
+    ap.add_argument("--asr-quality", dest="asr_quality", default=e("IN_ASR_QUALITY", "accuracy"), choices=["fast", "balanced", "accuracy"])
+    ap.add_argument("--asr-hints", dest="asr_hints", default=e("IN_ASR_HINTS", ""), help="Comma-separated names, games, brands, slang, and specialist terms to spell correctly")
     ap.add_argument("--num-clips", dest="num_clips", type=int, default=int(e("IN_NUM_CLIPS", "5") or 5))
     ap.add_argument("--clip-len", dest="clip_len", type=int, default=int(e("IN_CLIP_LEN", "45") or 45))
     ap.add_argument("--min-len", dest="min_len", type=int, default=int(e("IN_MIN_LEN", "18") or 18))
-    ap.add_argument("--max-len", dest="max_len", type=int, default=int(e("IN_MAX_LEN", "58") or 58))
+    ap.add_argument("--max-len", dest="max_len", type=int, default=int(e("IN_MAX_LEN", "180") or 180))
     ap.add_argument("--start", default=e("IN_START", ""))
     ap.add_argument("--end", default=e("IN_END", ""))
     ap.add_argument("--segment-minutes", dest="segment_minutes", type=float, default=float(e("IN_SEGMENT_MINUTES", "10") or 10))
@@ -267,7 +270,7 @@ def parse_args(argv=None):
     ap.add_argument("--caption-style", dest="caption_style", default=e("IN_CAPTION_STYLE", "hormozi"), choices=CAPTION_STYLES)
     ap.add_argument("--hook", default=e("IN_HOOK", "true"))
     ap.add_argument("--hook-duration", dest="hook_duration", default=e("IN_HOOK_DURATION", "auto"))
-    ap.add_argument("--cold-open", dest="cold_open", default=e("IN_COLD_OPEN", "false"))
+    ap.add_argument("--cold-open", dest="cold_open", default=e("IN_COLD_OPEN", "auto"))
     ap.add_argument("--pattern-interrupts", dest="pattern_interrupts", default=e("IN_PATTERN_INTERRUPTS", "auto"))
     ap.add_argument("--progress-bar", dest="progress_bar", default=e("IN_PROGRESS_BAR", "auto"))
     ap.add_argument("--trim-silence", dest="trim_silence", default=e("IN_TRIM_SILENCE", "auto"))
@@ -294,7 +297,7 @@ def parse_args(argv=None):
     ap.add_argument("--hwaccel", default=e("IN_HWACCEL", "auto"), choices=["auto", "none", "nvenc", "videotoolbox", "qsv", "vaapi"])
     ap.add_argument("--snap", default=e("IN_SNAP", "true"))
     ap.add_argument("--language", default=e("IN_LANGUAGE", "auto"))
-    ap.add_argument("--whisper-model", dest="whisper_model", default=e("IN_WHISPER_MODEL", "base"))
+    ap.add_argument("--whisper-model", dest="whisper_model", default=e("IN_WHISPER_MODEL", "medium"))
     ap.add_argument("--fps", default=e("IN_FPS", "auto"))
     ap.add_argument("--workers", type=int, default=int(e("IN_WORKERS", "0") or 0))
     ap.add_argument("--auto-continue", dest="auto_continue", default=e("IN_AUTO_CONTINUE", "true"))
@@ -308,7 +311,10 @@ def parse_args(argv=None):
     c.auto_continue = truthy(c.auto_continue)
     c.snap = truthy(c.snap)
     if c.platform == "shorts":
-        c.max_len = min(c.max_len, 58)
+        # YouTube currently accepts Shorts up to three minutes; keep the chosen duration intact.
+        c.max_len = min(c.max_len, 180)
+    c.clip_len = max(12, min(int(c.clip_len), 180))
+    c.max_len = max(c.min_len, min(int(c.max_len), 180))
     c.music_volume = min(0.35, max(0.0, c.music_volume))
     c.dedupe_similarity = min(0.95, max(0.30, c.dedupe_similarity))
     return c

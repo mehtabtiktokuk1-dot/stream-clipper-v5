@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 from .audio_hype import apply_cold_open, compute_jump_cuts, synthesize_sfx_track
-from .captions import build_ass, build_srt, render_hook_banner_png
+from .captions import build_ass, render_hook_banner_png, write_caption_assets
 from .config import EDIT_STYLES, QUALITY, truthy
 from .delivery import stamp_thumbnail
 from .media import detect_hw_encoder, grab_frames, inp_args, log, src_dims
@@ -271,6 +271,51 @@ def _color_and_polish(st, W, OH, dur, progress_on, peak_times=None):
     return ",".join(parts)
 
 
+
+def _auto_edit_decisions(cfg, words, dur, peak_times, style_cfg):
+    """Resolve every per-clip `auto` edit using the actual transcript/event pattern."""
+    words = list(words or [])
+    peaks = sorted(float(x) for x in (peak_times or []) if 0 <= float(x) <= dur)
+    niche = str(getattr(cfg, "niche", "gaming"))
+    style = str(getattr(cfg, "style", "viral"))
+    platform = str(getattr(cfg, "platform", "all"))
+    gaps = [max(0.0, float(b.get("s", 0)) - float(a.get("e", 0)))
+            for a, b in zip(words, words[1:])]
+    long_gaps = [g for g in gaps if g >= 0.95]
+    speech_coverage = min(1.0, sum(max(0.0, float(w.get("e", 0)) - float(w.get("s", 0))) for w in words) / max(dur, 1.0))
+    gap_ratio = len(long_gaps) / max(1, len(gaps))
+    has_speech = len(words) >= 8
+    event_density = len(peaks) / max(dur / 15.0, 1.0)
+
+    # Silence trimming is conservative: only cut conversational dead-air, not gameplay suspense.
+    trim_auto = (niche in ("podcast", "just_chatting", "irl") and has_speech
+                 and (len(long_gaps) >= 2 or gap_ratio >= 0.10))
+    # A cold open must tease a later payoff, not just exist because any peak was detected.
+    cold_auto = (dur >= 24 and has_speech and any(0.28 * dur <= p <= 0.88 * dur for p in peaks)
+                 and style not in ("cinematic", "editorial", "noir"))
+    # Avoid constant zooms on low-event clips; retain them for fast, high-energy moments.
+    pattern_auto = (bool(style_cfg.get("pattern_interrupt")) and dur >= 16
+                    and (event_density >= 0.75 or niche == "gaming" and len(peaks) >= 2))
+    progress_auto = (bool(style_cfg.get("progress_bar")) and platform in ("tiktok", "reels", "shorts", "facebook")
+                     and dur >= 18 and style not in ("cinematic", "editorial", "noir"))
+    denoise_auto = (niche in ("podcast", "irl", "just_chatting") and has_speech)
+    sfx_auto = (niche == "gaming" and len(peaks) >= 2 and style not in ("cinematic", "editorial", "noir")
+                or niche == "irl" and len(peaks) >= 3 and style in ("viral", "chaos"))
+    # Shorter hook cards for rapid clips; allow more reading time for quote-led content.
+    if dur < 28:
+        hook_auto = 2.8
+    elif niche in ("podcast", "just_chatting"):
+        hook_auto = 3.8
+    else:
+        hook_auto = 3.3
+    return {
+        "trim_silence": trim_auto, "cold_open": cold_auto,
+        "pattern_interrupts": pattern_auto, "progress_bar": progress_auto,
+        "denoise": denoise_auto, "sfx": sfx_auto, "hook_duration": hook_auto,
+        "speech_coverage": round(speech_coverage, 3), "long_gaps": len(long_gaps),
+        "event_density": round(event_density, 3),
+    }
+
 def render_clip(
     src,
     dur,
@@ -294,17 +339,18 @@ def render_clip(
     plan = plan or plan_layout(src, ss, dur, cfg, tmp)
     st = EDIT_STYLES.get(getattr(cfg, "style", "viral"), EDIT_STYLES["viral"])
 
-    # Silence jump-cuts (auto in podcast/just_chatting or explicit) + remap peak_times!
+    auto = _auto_edit_decisions(cfg, words, dur, peak_times, st)
     trim_arg = str(getattr(cfg, "trim_silence", "auto")).lower()
-    trim_on = truthy(trim_arg) if trim_arg != "auto" else (cfg.niche in ("podcast", "just_chatting"))
+    trim_on = truthy(trim_arg) if trim_arg != "auto" else auto["trim_silence"]
     jump_segs = [(0.0, dur)]
     if trim_on and words:
         jump_segs, words, peak_times = compute_jump_cuts(words, dur, peak_times=peak_times)
-    co_arg = str(getattr(cfg, "cold_open", "false")).lower()
-    co_on = truthy(co_arg) if co_arg != "auto" else (cfg.niche in ("podcast", "just_chatting") and dur >= 28.0)
+    co_arg = str(getattr(cfg, "cold_open", "auto")).lower()
+    co_on = truthy(co_arg) if co_arg != "auto" else auto["cold_open"]
     if co_on and peak_times:
         jump_segs, words, peak_times = apply_cold_open(jump_segs, words, peak_times, dur)
     effective_dur = sum(e - s for s, e in jump_segs)
+    log("auto edit decisions:", {k: auto[k] for k in ("trim_silence", "cold_open", "pattern_interrupts", "progress_bar", "denoise", "sfx", "hook_duration", "long_gaps", "event_density")})
 
     W = 1440 if cfg.resolution == "1440" else 1080
     OH = W * 16 // 9
@@ -320,7 +366,7 @@ def render_clip(
     if str(getattr(cfg, "hook_duration", "auto")).lower() == "full":
         hdur = None
     elif str(getattr(cfg, "hook_duration", "auto")).lower() == "auto":
-        hdur = st.get("hook_duration", 3.8)
+        hdur = auto["hook_duration"]
     else:
         hdur = float(cfg.hook_duration)
 
@@ -340,11 +386,12 @@ def render_clip(
             highlight_words=highlight_words,
             censor=getattr(cfg, "censor", False),
             use_pil_hook=use_pil_hook,
+            platform=getattr(cfg, "platform", "all"),
         ),
         encoding="utf-8",
     )
 
-    progress_on = truthy(cfg.progress_bar) if str(getattr(cfg, "progress_bar", "auto")).lower() != "auto" else st.get("progress_bar", False)
+    progress_on = truthy(cfg.progress_bar) if str(getattr(cfg, "progress_bar", "auto")).lower() != "auto" else auto["progress_bar"]
     polish = _color_and_polish(st, W, OH, effective_dur, progress_on, peak_times=peak_times)
 
     ains = 1 if len(src["inputs"]) > 1 else 0
@@ -359,7 +406,9 @@ def render_clip(
         )
         h_idx = len(src["inputs"]) + len(extra_inputs)
         extra_inputs.append({"url": str(hook_png), "headers": None})
-        hy = _ev((190 if lay in ("split", "podcast_split", "pip", "fill", "speaker_track") else 205) * k)
+        platform_name = getattr(cfg, "platform", "all")
+        hy_base = 350 if platform_name in ("reels", "facebook") else (290 if platform_name in ("tiktok", "shorts") else 330)
+        hy = _ev(hy_base * k)
         hx = _ev((W - hw) / 2)
         h_end = effective_dur if hdur is None else min(effective_dur, float(hdur))
         fade_out = f",fade=t=out:st={max(0.2, h_end - 0.30):.2f}:d=0.28:alpha=1" if h_end < effective_dur - 0.2 else ""
@@ -396,7 +445,7 @@ def render_clip(
         amap = f"[{ains}:a:0]"
 
     pi_arg = str(getattr(cfg, "pattern_interrupts", "auto")).lower()
-    pi_on = truthy(pi_arg) if pi_arg != "auto" else bool(st.get("pattern_interrupt", False))
+    pi_on = truthy(pi_arg) if pi_arg != "auto" else auto["pattern_interrupts"]
     zoom_mult = 0.75 if getattr(cfg, "platform", "all") == "reels" else 1.0
     zexpr = _zoom_expr(effective_dur, st, peak_times or [], pattern_interrupt=pi_on, zoom_mult=zoom_mult)
 
@@ -541,7 +590,7 @@ def render_clip(
     # Audio mastering chain (+ optional micro-SFX mix)
     af_parts = ["highpass=f=75"]
     dn_arg = str(getattr(cfg, "denoise", "auto")).lower()
-    dn_on = truthy(dn_arg) if dn_arg != "auto" else (getattr(cfg, "niche", "gaming") in ("irl", "podcast", "just_chatting"))
+    dn_on = truthy(dn_arg) if dn_arg != "auto" else auto["denoise"]
     if dn_on:
         af_parts.append("afftdn=nf=-25")
     if st.get("voice_eq"):
@@ -555,7 +604,7 @@ def render_clip(
     af = ",".join(af_parts)
 
     sfx_arg = str(getattr(cfg, "sfx", "auto")).lower()
-    sfx_on = truthy(sfx_arg) if sfx_arg != "auto" else bool(st.get("sfx", False))
+    sfx_on = truthy(sfx_arg) if sfx_arg != "auto" else auto["sfx"]
     audio_base = amap
     if sfx_on:
         sfx_wav = tmp / "micro_sfx.wav"
@@ -608,7 +657,10 @@ def render_clip(
             cmd += ["-stream_loop", "-1"]
         cmd += ["-i", ei["url"]]
     cmd += [
-        "-t", f"{dur:.3f}",
+        # The filtered timeline can differ from source `dur` after jump cuts and
+        # the cold-open prepend. Cap the mux to the edited timeline duration so
+        # the rendered audio/video and ASS/SRT timestamps share the same clock.
+        "-t", f"{effective_dur:.3f}",
         "-filter_complex", fg,
         "-map", "[vout]",
         "-map", a_map_out,
@@ -637,8 +689,12 @@ def render_clip(
         timeout=30,
     )
     stamp_thumbnail(thumb, hook or "A MOMENT WORTH WATCHING", category=category)
-    if captions and words:
-        srt_txt = build_srt(words, effective_dur, censor=getattr(cfg, "censor", False))
-        if srt_txt:
-            out.with_suffix(".srt").write_text(srt_txt, encoding="utf-8")
+    if words:
+        quality_report = write_caption_assets(
+            out, words, effective_dur, censor=getattr(cfg, "censor", False),
+            asr_provider=getattr(cfg, "asr_provider", "auto"),
+            asr_quality=getattr(cfg, "asr_quality", "accuracy"),
+        )
+        if quality_report.get("low_confidence_words"):
+            log(f"caption review: {quality_report['low_confidence_words']} low-confidence words -> {out.stem}_caption_review.csv")
     return plan, effective_dur

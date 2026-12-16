@@ -18,15 +18,48 @@ from stream_clipper.audio_hype import (
     speech_rate_burst,
     synthesize_sfx_track,
 )
-from stream_clipper.captions import build_ass, build_srt, render_hook_banner_png
+from stream_clipper.captions import (build_ass, build_srt, build_vtt, caption_quality, render_hook_banner_png, write_caption_assets)
 from stream_clipper.config import CAPTION_STYLES, EDIT_STYLES, parse_args
 from stream_clipper.delivery import write_posting_guide
-from stream_clipper.llm import rank_candidates, transcript_features
+from stream_clipper.llm import rank_candidates, transcript_features, _validated_llm_items
 from stream_clipper.pipeline import _cache_key, _text_similarity
+from stream_clipper.media import _run_ytdlp_download
+from stream_clipper.layouts import _auto_edit_decisions
 from stream_clipper.vision import detect_gameplay_focus, extract_dominant_colors, track_gameplay_x
 
 
 class TestStreamClipperV5(unittest.TestCase):
+    def test_ytdlp_download_progress_capture(self):
+        # Download subprocess output must be streamed/captured rather than hidden.
+        result = _run_ytdlp_download(
+            [sys.executable, "-c", "print('download progress: 50%')"], timeout=10
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("download progress: 50%", result.stdout)
+
+    def test_context_aware_auto_edit_decisions(self):
+        cfg = parse_args(["--niche", "podcast", "--platform", "shorts", "--style", "podcast_pro"])
+        words = []
+        t = 0.2
+        for token in ("I", "never", "expected", "this", "to", "happen", "then", "everything", "changed", "and", "we", "laughed"):
+            words.append({"w": token, "s": t, "e": t + 0.22})
+            t += 0.30
+        # Insert long conversational pauses, then a later event/payoff peak.
+        words[6]["s"] += 1.4
+        words[7]["s"] += 1.4
+        decisions = _auto_edit_decisions(cfg, words, 42.0, [18.0, 31.0], {"pattern_interrupt": True, "progress_bar": True})
+        self.assertTrue(decisions["trim_silence"])
+        self.assertTrue(decisions["cold_open"])
+        self.assertFalse(decisions["sfx"])
+        self.assertTrue(decisions["denoise"])
+        self.assertEqual(decisions["hook_duration"], 3.8)
+        self.assertTrue(decisions["progress_bar"])
+
+        game_cfg = parse_args(["--niche", "gaming", "--platform", "shorts", "--style", "gaming_pro"])
+        game = _auto_edit_decisions(game_cfg, words, 42.0, [8.0, 18.0, 30.0], {"pattern_interrupt": True, "progress_bar": True})
+        self.assertFalse(game["trim_silence"])
+        self.assertTrue(game["sfx"])
+
     def test_config_presets(self):
         cfg = parse_args(["--style", "gaming_pro", "--caption-style", "kinetic", "--bg-style", "gradient"])
         self.assertEqual(cfg.style, "gaming_pro")
@@ -34,9 +67,15 @@ class TestStreamClipperV5(unittest.TestCase):
         self.assertEqual(cfg.bg_style, "gradient")
         self.assertEqual(len(EDIT_STYLES), 10)
         self.assertEqual(len(CAPTION_STYLES), 6)
-        music_cfg = parse_args(["--music-volume", "0.5", "--analysis-level", "deep"])
+        music_cfg = parse_args(["--music-volume", "0.5", "--analysis-level", "deep", "--asr-quality", "accuracy", "--asr-provider", "auto"])
         self.assertEqual(music_cfg.music_volume, 0.35)  # clamped to prevent music masking speech
         self.assertEqual(music_cfg.analysis_level, "deep")
+        self.assertEqual(music_cfg.asr_quality, "accuracy")
+        self.assertEqual(music_cfg.asr_provider, "auto")
+        self.assertEqual(music_cfg.whisper_model, "medium")
+        shorts_cfg = parse_args(["--platform", "shorts", "--clip-len", "120"])
+        self.assertEqual(shorts_cfg.max_len, 180)
+        self.assertEqual(shorts_cfg.clip_len, 120)
 
     def test_audio_hype_and_jump_cuts_peak_remap(self):
         sr = 16000
@@ -145,6 +184,39 @@ class TestStreamClipperV5(unittest.TestCase):
         self.assertGreater(cands[0]["final"], 0.0)
         self.assertIn("score_breakdown", cands[0])
 
+    def test_llm_output_is_validated_and_cannot_invent_highlight_words(self):
+        candidates = [{"text": "That clutch play was unbelievable", "words": [], "dur": 20, "sig": 0.8}]
+        data = {"items": [
+            {"id": 0, "score": 99, "hook": "  Huge\n moment  ", "title": "x" * 300,
+             "caption_post": "A caption", "tags": ["#Gaming", "not-a-tag", "#Gaming"],
+             "category": "made up category", "highlight_words": ["clutch", "invented"],
+             "why": "A reason"},
+            {"id": 100, "score": 9, "hook": "out of range"},
+            {"id": "bad", "score": 9},
+            {"id": 0, "score": float("nan"), "hook": "nan"},
+        ]}
+        clean = _validated_llm_items(data, candidates)
+        self.assertEqual(set(clean), {0})
+        self.assertEqual(clean[0]["score"], 10.0)
+        self.assertEqual(clean[0]["hook"], "Huge moment")
+        self.assertEqual(len(clean[0]["title"]), 120)
+        self.assertEqual(clean[0]["tags"], ["#Gaming"])
+        self.assertEqual(clean[0]["category"], "highlight")
+        self.assertEqual(clean[0]["highlight_words"], ["clutch"])
+
+    def test_malformed_llm_response_does_not_break_local_ranker(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        words = [{"w": "That", "s": 0.1, "e": 0.3}, {"w": "was", "s": 0.4, "e": 0.6},
+                 {"w": "a", "s": 0.7, "e": 0.8}, {"w": "great", "s": 0.9, "e": 1.2}]
+        candidates = [{"text": "That was a great moment", "words": words, "dur": 10, "sig": 0.8}]
+        cfg = SimpleNamespace(niche="gaming")
+        env = {k: "test-key" for k in ("GEMINI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "COHERE_API_KEY")}
+        with patch.dict("os.environ", env), patch("stream_clipper.llm.llm_json", return_value={"items": [{"id": "bad"}]}):
+            rank_candidates(candidates, cfg)
+        self.assertIn("final", candidates[0])
+        self.assertIsNone(candidates[0]["llm_score"])
+
     def test_posting_guide(self):
         with tempfile.TemporaryDirectory() as td:
             write_posting_guide(td, [{
@@ -159,9 +231,30 @@ class TestStreamClipperV5(unittest.TestCase):
 
 
 
+    def test_cold_open_maps_compressed_timeline_back_to_source_after_jump_cuts(self):
+        # Source timeline has a removed 5-second silence gap. The edited timeline
+        # is [0, 10] followed by [15, 30], so edited t=12 maps to source t=17.
+        jump_segs = [(0.0, 10.0), (15.0, 30.0)]
+        words = [
+            {"w": "start", "s": 0.5, "e": 0.9},
+            {"w": "payoff", "s": 11.6, "e": 12.4},
+            {"w": "later", "s": 20.0, "e": 20.5},
+        ]
+        segs, mapped_words, peaks = apply_cold_open(jump_segs, words, [12.0], 30.0)
+        # Teaser source interval is edited [11.1, 12.9] -> source [16.1, 17.9].
+        self.assertAlmostEqual(segs[0][0], 16.1, places=3)
+        self.assertAlmostEqual(segs[0][1], 17.9, places=3)
+        self.assertEqual(mapped_words[0]["w"], "payoff")
+        self.assertAlmostEqual(mapped_words[0]["s"], 0.5, places=3)
+        self.assertEqual(mapped_words[1]["w"], "start")
+        self.assertAlmostEqual(mapped_words[1]["s"], 2.3, places=3)
+        self.assertAlmostEqual(mapped_words[-1]["s"], 21.8, places=3)
+        self.assertAlmostEqual(peaks[0], 13.8, places=3)
+        self.assertAlmostEqual(sum(e - s for s, e in segs), 26.8, places=3)
+
     def test_research_features_srt_cold_open_and_platform(self):
-        cfg = parse_args(["--platform", "shorts", "--max-len", "65", "--cold-open", "true"])
-        self.assertEqual(cfg.max_len, 58)
+        cfg = parse_args(["--platform", "shorts", "--max-len", "180", "--cold-open", "true"])
+        self.assertEqual(cfg.max_len, 180)
         words = [
             {"w": "Wait", "s": 0.5, "e": 0.9},
             {"w": "boom!", "s": 14.5, "e": 15.2},
@@ -171,6 +264,119 @@ class TestStreamClipperV5(unittest.TestCase):
         segs, cwords, cpeaks = apply_cold_open([(0.0, 25.0)], words, [15.0], 25.0)
         self.assertEqual(len(segs), 2)
         self.assertGreater(cpeaks[0], 15.0)
+
+
+    def test_caption_platform_safe_positions_and_sidecars(self):
+        from stream_clipper.captions import _caption_y
+        self.assertEqual(_caption_y("crop", platform="reels"), 1080)
+        self.assertEqual(_caption_y("crop", platform="facebook"), 1080)
+        self.assertEqual(_caption_y("crop", platform="shorts"), 1080)
+        self.assertEqual(_caption_y("crop", platform="tiktok"), 1080)
+        from stream_clipper.captions import _hook_y
+        for platform in ("all", "reels", "facebook", "shorts", "tiktok"):
+            self.assertGreaterEqual(_hook_y("crop", platform=platform), 350)
+        words = [
+            {"w": "Arman", "s": 0.1, "e": 0.5, "p": 0.92, "p_kind": "word_probability", "asr": "local"},
+            {"w": "Sarukyan", "s": 0.55, "e": 1.0, "p": 0.31, "p_kind": "word_probability", "asr": "local"},
+            {"w": "wins!", "s": 1.05, "e": 1.4, "p": 0.88, "p_kind": "word_probability", "asr": "local"},
+        ]
+        self.assertIn("WEBVTT", build_vtt(words, 3.0))
+        q = caption_quality(words)
+        self.assertTrue(q["review_required"])
+        self.assertEqual(q["low_confidence_words"], 1)
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "clip.mp4"
+            mp4.write_bytes(b"placeholder")
+            report = write_caption_assets(mp4, words, 3.0, asr_provider="local", asr_quality="accuracy")
+            self.assertEqual(report["low_confidence_words"], 1)
+            self.assertTrue((Path(td) / "clip.srt").exists())
+            self.assertTrue((Path(td) / "clip.vtt").exists())
+            self.assertTrue((Path(td) / "clip_caption_review.csv").exists())
+            review = (Path(td) / "clip_caption_review.csv").read_text(encoding="utf-8-sig")
+            self.assertIn("Sarukyan", review)
+            self.assertIn("REVIEW", review)
+
+
+    def test_groq_provider_is_strict_when_explicitly_selected(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from stream_clipper.audio_hype import transcribe
+        cfg = SimpleNamespace(asr_provider="groq", asr_quality="accuracy", whisper_model="medium", language="en", niche="podcast", asr_hints="")
+        with patch.dict("os.environ", {"GROQ_ASR_API_KEY": "", "GROQ_API_KEY": ""}, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "is missing"):
+                transcribe(np.zeros(16000, dtype=np.int16), cfg)
+
+    def test_groq_word_timestamp_mapping(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from stream_clipper.audio_hype import _groq_transcribe
+        class FakeResponse:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {
+                    "text": "Hello world.",
+                    "words": [
+                        {"word": "Hello", "start": 0.1, "end": 0.4},
+                        {"word": "world.", "start": 0.45, "end": 0.9},
+                    ],
+                    "segments": [{"start": 0.0, "end": 1.0, "avg_logprob": -0.1}],
+                }
+        cfg = SimpleNamespace(language="en", niche="podcast", asr_hints="Joe Rogan")
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key", "GROQ_ASR_API_KEY": ""}, clear=False):
+            with patch("requests.post", return_value=FakeResponse()) as post:
+                text, words = _groq_transcribe(np.zeros(16000, dtype=np.int16), cfg)
+        self.assertEqual(text, "Hello world.")
+        self.assertEqual(len(words), 2)
+        self.assertEqual(words[0]["asr"], "groq")
+        self.assertEqual(words[0]["p_kind"], "segment_proxy")
+        self.assertAlmostEqual(words[0]["p"], np.exp(-0.1), places=4)
+        self.assertEqual(post.call_args.kwargs["timeout"], (15, 180))
+
+    def test_groq_large_audio_is_chunked_and_overlap_timestamps_are_merged(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from stream_clipper.audio_hype import _groq_transcribe
+
+        class FakeResponse:
+            status_code = 200
+            text = ""
+            def __init__(self, payload):
+                self.payload = payload
+            def json(self):
+                return self.payload
+
+        responses = [
+            FakeResponse({
+                "text": "hello there",
+                "words": [
+                    {"word": "hello", "start": 0.10, "end": 0.35},
+                    {"word": "there", "start": 1.25, "end": 1.45},
+                ],
+                "segments": [{"start": 0.0, "end": 1.5, "avg_logprob": -0.1}],
+            }),
+            FakeResponse({
+                "text": "there again",
+                "words": [
+                    {"word": "there", "start": 0.0, "end": 0.20},
+                    {"word": "again", "start": 0.30, "end": 0.55},
+                ],
+                "segments": [{"start": 0.0, "end": 1.75, "avg_logprob": -0.05}],
+            }),
+        ]
+        cfg = SimpleNamespace(language="en", niche="podcast", asr_hints="Joe Rogan")
+        env = {
+            "GROQ_API_KEY": "test-key", "GROQ_ASR_API_KEY": "",
+            "GROQ_ASR_CHUNK_SECONDS": "2", "GROQ_ASR_CHUNK_OVERLAP": "0.25",
+        }
+        with patch.dict("os.environ", env, clear=False):
+            with patch("requests.post", side_effect=responses) as post:
+                text, words = _groq_transcribe(np.zeros(3 * 16000, dtype=np.int16), cfg)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual([w["w"] for w in words], ["hello", "there", "again"])
+        self.assertEqual(text, "hello there again")
+        self.assertAlmostEqual(words[2]["s"], 1.55, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

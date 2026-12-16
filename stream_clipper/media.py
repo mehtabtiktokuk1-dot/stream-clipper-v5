@@ -1,6 +1,7 @@
 """Media I/O, thread-safe yt-dlp/streamlink wrappers, hardware encoder detection, and frame extraction."""
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -117,20 +118,76 @@ def ytdlp_base(client=None):
     return a
 
 
+def _run_ytdlp_download(cmd, timeout):
+    """Run a yt-dlp download while streaming progress into Actions/local logs.
+
+    The old subprocess.run(capture_output=True) hid yt-dlp's progress bar until
+    the entire download finished, making a healthy download look frozen.
+    """
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1, universal_newlines=True,
+    )
+    lines = []
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in proc.stdout:
+                q.put(line.rstrip("\r\n"))
+        finally:
+            q.put(None)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    started = time.monotonic()
+    stream_done = False
+    while proc.poll() is None or not stream_done:
+        if time.monotonic() - started > timeout:
+            proc.kill()
+            proc.wait()
+            raise subprocess.TimeoutExpired(cmd, timeout, output="\n".join(lines))
+        try:
+            line = q.get(timeout=1)
+        except queue.Empty:
+            continue
+        if line is None:
+            stream_done = True
+            continue
+        if line:
+            lines.append(line)
+            # yt-dlp emits a fresh line per update with --newline.
+            log("[yt-dlp]", line[:500])
+    rc = proc.wait()
+    reader.join(timeout=2)
+    if proc.stdout:
+        proc.stdout.close()
+    output = "\n".join(lines)
+    return subprocess.CompletedProcess(cmd, rc, stdout=output, stderr="")
+
+
 def ytdlp(extra, plat, timeout=600):
     tries = YT_CLIENT_TRIES if plat == "youtube" else [None]
     last = None
+    is_download = "-o" in extra or "--output" in extra or "--download-sections" in extra
     for c in tries:
-        r = subprocess.run(ytdlp_base(c) + extra, capture_output=True, text=True, timeout=timeout)
+        cmd = ytdlp_base(c)
+        if is_download:
+            cmd += ["--newline", "--progress"]
+        cmd += extra
+        if is_download:
+            r = _run_ytdlp_download(cmd, timeout)
+        else:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if r.returncode == 0:
             return r
         last = r
-        err = (r.stderr or "").strip()
+        err = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
         log(f"yt-dlp failed (client={c or 'default'}): {err.splitlines()[-1][:220] if err else '?'}")
         if any(k in err for k in ("Private video", "has been removed", "members-only", "Video unavailable")) \
                 and "Sign in" not in err:
             break
-    msg = (last.stderr or "")[-800:]
+    msg = (((last.stderr or "") + "\n" + (last.stdout or ""))[-800:]) if last else "yt-dlp failed without output"
     if "Sign in to confirm" in msg or "bot" in msg.lower():
         msg += ("\n>>> YouTube blocked this server IP as a bot. Fix: add the YT_COOKIES secret "
                 "(and/or PROXY_URL). See README section 'YouTube blocks bots'.")

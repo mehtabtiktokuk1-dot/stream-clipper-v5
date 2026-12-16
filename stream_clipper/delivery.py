@@ -153,16 +153,27 @@ def deliver(video, meta, thumb=None):
         with _DELIVERY_LOCK:
             try:
                 if not _release_made:
-                    subprocess.run(
+                    created = subprocess.run(
                         ["gh", "release", "create", RELEASE_TAG,
                          "--title", f"Clips (run {os.getenv('GITHUB_RUN_ID', '')})",
                          "--notes", "Professionally edited clips from Stream Clipper v5"],
-                        capture_output=True, text=True,
+                        capture_output=True, text=True, timeout=90,
                     )
+                    if created.returncode != 0:
+                        # A release may already exist after a retry/resumed job.
+                        existing = subprocess.run(
+                            ["gh", "release", "view", RELEASE_TAG],
+                            capture_output=True, text=True, timeout=45,
+                        )
+                        if existing.returncode != 0:
+                            log("release creation failed; preserving local/artifact delivery:", (created.stderr or created.stdout)[-300:])
+                            return
                     _release_made = True
-                r = subprocess.run(["gh", "release", "upload", RELEASE_TAG, *files, "--clobber"],
-                                   capture_output=True, text=True)
-                log("uploaded to release" if r.returncode == 0 else "release upload failed: " + r.stderr[-200:])
+                r = subprocess.run(
+                    ["gh", "release", "upload", RELEASE_TAG, *files, "--clobber"],
+                    capture_output=True, text=True, timeout=300,
+                )
+                log("uploaded to release" if r.returncode == 0 else "release upload failed: " + (r.stderr or r.stdout)[-300:])
             except Exception as e:
                 log("release upload error:", e)
 
@@ -171,12 +182,16 @@ def deliver(video, meta, thumb=None):
         try:
             import requests
             with open(video, "rb") as f:
-                requests.post(
+                response = requests.post(
                     f"https://api.telegram.org/bot{tok}/sendVideo",
                     data={"chat_id": chat, "caption": meta[:900], "supports_streaming": "true"},
                     files={"video": f},
                     timeout=300,
                 )
+                if response.status_code >= 400:
+                    log("telegram delivery failed:", response.status_code, response.text[:240])
+                else:
+                    log("telegram delivery completed")
         except Exception as e:
             log("telegram error:", str(e)[:120])
 
@@ -207,7 +222,13 @@ def write_posting_guide(out_dir, entries):
         vsc = e.get("virality_score") or int(round(e.get("score", 0) * 99))
         sub_sc = f" (Hook {e['hook_score']} | Flow {e['flow_score']} | Energy {e['energy_score']})" if e.get("hook_score") else ""
         lines.append(f"- **File:** `{e['file']}` ({e.get('duration', 0):.1f}s) | **Virality Score:** **{vsc}/99**{sub_sc} | **Category:** `{e.get('category') or 'highlight'}`")
-        lines.append(f"- **Source Timestamp:** `{e.get('source_time', '00:00:00')}` | **Layout:** `{e.get('layout')}` | **Style:** `{e.get('style')}` / `{e.get('caption_style')}`")
+        lines.append(f"- **Source Timestamp:** `{e.get('source_time', '00:00:00')}` | **Platform:** `{e.get('platform', 'all')}` | **Layout:** `{e.get('layout')}` | **Style:** `{e.get('style')}` / `{e.get('caption_style')}`")
+        cq = e.get("caption_quality") or {}
+        if cq:
+            conf = cq.get("mean_confidence")
+            conf_txt = "not available" if conf is None else f"{conf:.0%}"
+            asr_txt = ", ".join(cq.get("providers_used") or []) or "unknown provider"
+            lines.append(f"- **Caption ASR:** {asr_txt} | **Confidence indicator:** {conf_txt} | **Words to review:** {cq.get('low_confidence_words', 0)} low-confidence, {cq.get('unscored_words', 0)} unscored")
         if e.get("hook"):
             lines.append(f"- **Hook Banner:** {e['hook']}")
         cap = e.get("caption_post") or f"{e.get('title') or e.get('hook')} {e.get('tags', '')}".strip()
